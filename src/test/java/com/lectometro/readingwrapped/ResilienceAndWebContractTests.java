@@ -2,14 +2,18 @@ package com.lectometro.readingwrapped;
 
 import com.lectometro.readingwrapped.analytics.AnalyticsService;
 import com.lectometro.readingwrapped.analytics.WrappedController;
+import com.lectometro.readingwrapped.catalog.BookDto;
 import com.lectometro.readingwrapped.catalog.BookEnrichmentStatus;
+import com.lectometro.readingwrapped.catalog.BookJdbcRepository;
 import com.lectometro.readingwrapped.catalog.CatalogController;
 import com.lectometro.readingwrapped.catalog.CatalogService;
 import com.lectometro.readingwrapped.catalog.OpenLibraryClient;
+import com.lectometro.readingwrapped.catalog.ReadingStatus;
 import com.lectometro.readingwrapped.ingestion.ImportController;
 import com.lectometro.readingwrapped.ingestion.IngestionService;
 import com.lectometro.readingwrapped.shared.AppConfig;
 import com.lectometro.readingwrapped.shared.AuthController;
+import com.lectometro.readingwrapped.shared.ForbiddenException;
 import com.lectometro.readingwrapped.shared.GlobalExceptionHandler;
 import com.lectometro.readingwrapped.shared.ResourceNotFoundException;
 import com.lectometro.readingwrapped.shared.UserContextResolver;
@@ -18,7 +22,11 @@ import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.springboot3.circuitbreaker.autoconfigure.CircuitBreakerAutoConfiguration;
 import io.github.resilience4j.springboot3.ratelimiter.autoconfigure.RateLimiterAutoConfiguration;
 import io.github.resilience4j.springboot3.retry.autoconfigure.RetryAutoConfiguration;
+import java.time.Instant;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -26,6 +34,7 @@ import org.springframework.boot.autoconfigure.aop.AopAutoConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -40,16 +49,22 @@ import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.client.ExpectedCount.once;
 import static org.springframework.test.web.client.ExpectedCount.times;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -264,12 +279,13 @@ class ResilienceAndWebContractTests {
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.publicCoverUrl", is("https://cdn.test/covers/abc.webp")));
 
-        // 4. /catalog/books rechaza coverUrl maliciosa (javascript:) y publishYear fuera de rango -> 400
+        // 4. /catalog/books rechaza coverUrl maliciosa (javascript:), publishYear fuera de rango e ISBN inválido -> 400
         mockMvc.perform(post("/api/v1/catalog/books")
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
+                                  "isbn": "978-987-8433-12-9",
                                   "title": "Libro Test",
                                   "author": "Autor Test",
                                   "publishYear": 9999,
@@ -277,8 +293,34 @@ class ResilienceAndWebContractTests {
                                 }
                                 """))
                 .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.fieldErrors.isbn").exists())
                 .andExpect(jsonPath("$.fieldErrors.coverUrl").exists())
                 .andExpect(jsonPath("$.fieldErrors.publishYear").exists());
+
+        // 4b. /catalog/books acepta ISBN-13 y ISBN-10 (con X) válidos con guiones -> 201 Created
+        mockMvc.perform(post("/api/v1/catalog/books")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "isbn": "978-987-8433-12-7",
+                                  "title": "Libro Valido 13",
+                                  "author": "Autor Test"
+                                }
+                                """))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(post("/api/v1/catalog/books")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "isbn": "0-8044-2957-X",
+                                  "title": "Libro Valido 10",
+                                  "author": "Autor Test"
+                                }
+                                """))
+                .andExpect(status().isCreated());
 
         // 5. /wrapped/{year} y /{year}/share rechazan años fuera de rango [1900..2100] -> 400
         mockMvc.perform(get("/api/v1/wrapped/99999")
@@ -290,6 +332,124 @@ class ResilienceAndWebContractTests {
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status", is(400)));
+
+        // 6. GET /catalog/books/search consulta el catálogo global pasando userId opcional para adjuntar el estado del usuario
+        when(catalogService.searchBooks(any(), any())).thenReturn(List.of());
+        mockMvc.perform(get("/api/v1/catalog/books/search").param("q", "dune"))
+                .andExpect(status().isOk());
+        verify(catalogService).searchBooks("dune", null);
+
+        // 7. PATCH /catalog/books/{bookId}/status actualiza el estado (TO_READ, READING, READ, ABANDONED, FINISHED)
+        UUID statusBookId = UUID.randomUUID();
+        when(catalogService.updateBookReadingStatus(any(), org.mockito.ArgumentMatchers.eq(statusBookId), org.mockito.ArgumentMatchers.eq(ReadingStatus.READING), any(), any()))
+                .thenReturn(new BookDto(
+                        statusBookId, "9788433998859", "Nuestra parte de noche", "Mariana Enriquez",
+                        null, 680, List.of("Terror"), null, 2019, false, "COMMUNITY", null, Instant.now(),
+                        "READING", null, null));
+
+        mockMvc.perform(patch("/api/v1/catalog/books/{bookId}/status", statusBookId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"READING\"}"))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(patch("/api/v1/catalog/books/{bookId}/status", statusBookId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"INVALID_STATE\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.fieldErrors.status").exists());
+
+        mockMvc.perform(patch("/api/v1/catalog/books/{bookId}/status", statusBookId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"READING\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.userReadingStatus", is("READING")));
+
+        // 8. DELETE /catalog/books/{bookId} sin sesión -> 401; con sesión válida -> 204; sin permiso -> 403; inexistente -> 404
+        UUID existingBookId = UUID.randomUUID();
+        UUID forbiddenBookId = UUID.randomUUID();
+        UUID missingBookId = UUID.randomUUID();
+        doThrow(new ForbiddenException("Acción no permitida"))
+                .when(catalogService).deleteCommunityBook(any(UUID.class), org.mockito.ArgumentMatchers.eq(forbiddenBookId));
+        doThrow(new ResourceNotFoundException("Libro no encontrado"))
+                .when(catalogService).deleteCommunityBook(any(UUID.class), org.mockito.ArgumentMatchers.eq(missingBookId));
+
+        mockMvc.perform(delete("/api/v1/catalog/books/{bookId}", existingBookId))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(delete("/api/v1/catalog/books/{bookId}", existingBookId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt))
+                .andExpect(status().isNoContent());
+
+        mockMvc.perform(delete("/api/v1/catalog/books/{bookId}", forbiddenBookId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.status", is(403)));
+
+        mockMvc.perform(delete("/api/v1/catalog/books/{bookId}", missingBookId)
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void testDeleteCommunityBookRemovesOnlyUserReadsAndPreservesGlobalCatalog() {
+        UUID userA = UUID.randomUUID();
+        UUID userB = UUID.randomUUID();
+        UUID bookId = UUID.randomUUID();
+
+        BookJdbcRepository bookRepo = mock(BookJdbcRepository.class);
+        StringRedisTemplate redisTemplate = mock(StringRedisTemplate.class);
+        AnalyticsService analyticsService = mock(AnalyticsService.class);
+
+        BookDto catalogBook = new BookDto(
+                bookId,
+                "9788433998859",
+                "Nuestra parte de noche",
+                "Mariana Enriquez",
+                null,
+                680,
+                List.of("Terror"),
+                null,
+                2019,
+                false,
+                "COMMUNITY",
+                userB,
+                Instant.now()
+        );
+        when(bookRepo.findById(bookId)).thenReturn(Optional.of(catalogBook));
+        when(bookRepo.findAffectedYearsForUserAndBook(userA, bookId)).thenReturn(List.of(2026));
+
+        CatalogService service = new CatalogService(
+                bookRepo, null, redisTemplate, new com.fasterxml.jackson.databind.ObjectMapper(),
+                null, null, analyticsService);
+
+        // El usuario A desasigna el libro de su biblioteca (user_reads) sin borrarlo ni ocultarlo de `books`
+        service.deleteCommunityBook(userA, bookId);
+
+        verify(bookRepo).deleteUserReadsForBook(userA, bookId);
+        verify(redisTemplate, never()).delete("book:isbn:9788433998859");
+        verify(analyticsService).invalidateUserWrappedCache(userA, 2026);
+        verify(analyticsService).refreshOrClearWrappedAsync(userA, 2026);
+        verify(analyticsService, never()).invalidateUserWrappedCache(userB, 2026);
+
+        // Libro inexistente -> 404 ResourceNotFoundException
+        UUID missingId = UUID.randomUUID();
+        when(bookRepo.findById(missingId)).thenReturn(Optional.empty());
+        assertThrows(ResourceNotFoundException.class, () -> service.deleteCommunityBook(userA, missingId));
+
+        // Actualizar estado de lectura (ej. ABANDONED) actualiza user_reads y refresca Wrapped de userA
+        when(bookRepo.upsertUserBookStatus(
+                org.mockito.ArgumentMatchers.eq(userA),
+                org.mockito.ArgumentMatchers.eq(bookId),
+                org.mockito.ArgumentMatchers.eq(ReadingStatus.ABANDONED),
+                any(),
+                any(),
+                org.mockito.ArgumentMatchers.eq(680)))
+                .thenReturn(Set.of(2026));
+
+        BookDto updatedStatusBook = service.updateBookReadingStatus(userA, bookId, ReadingStatus.ABANDONED, null, null);
+        assertEquals("ABANDONED", updatedStatusBook.userReadingStatus());
     }
 
     @Configuration

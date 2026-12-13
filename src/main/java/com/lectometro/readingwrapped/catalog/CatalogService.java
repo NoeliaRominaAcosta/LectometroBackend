@@ -2,6 +2,7 @@ package com.lectometro.readingwrapped.catalog;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lectometro.readingwrapped.analytics.AnalyticsService;
+import com.lectometro.readingwrapped.shared.ResourceNotFoundException;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -251,7 +252,11 @@ public class CatalogService {
     }
 
     public List<BookDto> searchBooks(String query) {
-        return bookRepository.searchByTitleOrAuthor(query, 20);
+        return searchBooks(query, null);
+    }
+
+    public List<BookDto> searchBooks(String query, UUID userId) {
+        return bookRepository.searchByTitleOrAuthor(query, 20, userId);
     }
 
     public record CoverUploadUrlResponse(
@@ -327,6 +332,7 @@ public class CatalogService {
         cacheBookInRedis(BOOK_CACHE_PREFIX + isbn13, saved);
 
         if (req.markAsRead() != null && Boolean.TRUE.equals(req.markAsRead().enabled())) {
+            ReadingStatus readingStatus = ReadingStatus.fromNullable(req.markAsRead().status());
             LocalDate dateRead = req.markAsRead().dateRead() != null
                     ? req.markAsRead().dateRead()
                     : LocalDate.now();
@@ -336,9 +342,10 @@ public class CatalogService {
 
             jdbcTemplate.update(
                     """
-                    INSERT INTO user_reads (id, user_id, book_id, date_read, user_rating, pages_read)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO user_reads (id, user_id, book_id, date_read, user_rating, pages_read, reading_status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT (user_id, book_id, date_read) DO UPDATE SET
+                        reading_status = EXCLUDED.reading_status,
                         user_rating = COALESCE(EXCLUDED.user_rating, user_reads.user_rating),
                         pages_read = COALESCE(EXCLUDED.pages_read, user_reads.pages_read)
                     """,
@@ -347,13 +354,20 @@ public class CatalogService {
                     saved.id(),
                     java.sql.Date.valueOf(dateRead),
                     rating,
-                    saved.pageCount()
+                    saved.pageCount(),
+                    readingStatus.name()
             );
 
             int targetYear = dateRead.getYear();
             Runnable triggerWrappedRefresh = () -> {
-                analyticsService.invalidateUserWrappedCache(userId, targetYear);
-                analyticsService.recalculateAndCacheWrappedAsync(userId, targetYear);
+                if (analyticsService != null) {
+                    analyticsService.invalidateUserWrappedCache(userId, targetYear);
+                    if (readingStatus.countsTowardWrapped()) {
+                        analyticsService.recalculateAndCacheWrappedAsync(userId, targetYear);
+                    } else {
+                        analyticsService.refreshOrClearWrappedAsync(userId, targetYear);
+                    }
+                }
             };
             if (TransactionSynchronizationManager.isSynchronizationActive()) {
                 TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -365,9 +379,89 @@ public class CatalogService {
             } else {
                 triggerWrappedRefresh.run();
             }
+
+            return saved.withUserStatus(readingStatus.name(), dateRead, rating);
         }
 
         return saved;
+    }
+
+    @Transactional
+    public BookDto updateBookReadingStatus(
+            UUID userId,
+            UUID bookId,
+            ReadingStatus status,
+            LocalDate dateRead,
+            Integer userRating) {
+
+        BookDto book = bookRepository.findById(bookId)
+                .orElseThrow(() -> new ResourceNotFoundException("Libro no encontrado en el catálogo"));
+
+        LocalDate effectiveDate = dateRead != null ? dateRead : LocalDate.now();
+        Integer normalizedRating = userRating != null ? Math.max(1, Math.min(5, userRating)) : null;
+
+        Set<Integer> affectedYears = bookRepository.upsertUserBookStatus(
+                userId,
+                bookId,
+                status,
+                effectiveDate,
+                normalizedRating,
+                book.pageCount()
+        );
+
+        Runnable postCommitRefresh = () -> {
+            if (analyticsService != null) {
+                for (int year : affectedYears) {
+                    analyticsService.invalidateUserWrappedCache(userId, year);
+                    analyticsService.refreshOrClearWrappedAsync(userId, year);
+                }
+            }
+        };
+
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    postCommitRefresh.run();
+                }
+            });
+        } else {
+            postCommitRefresh.run();
+        }
+
+        return book.withUserStatus(status.name(), effectiveDate, normalizedRating);
+    }
+
+    @Transactional
+    public void deleteCommunityBook(UUID userId, UUID bookId) {
+        bookRepository.findById(bookId)
+                .orElseThrow(() -> new ResourceNotFoundException("Libro no encontrado en el catálogo"));
+
+        List<Integer> affectedYears =
+                bookRepository.findAffectedYearsForUserAndBook(userId, bookId);
+
+        // Quita el libro únicamente de la biblioteca/lecturas del usuario actual; el registro en `books` permanece intacto y buscable.
+        bookRepository.deleteUserReadsForBook(userId, bookId);
+
+        Runnable postCommitCleanup = () -> {
+            if (analyticsService != null) {
+                for (int year : affectedYears) {
+                    analyticsService.invalidateUserWrappedCache(userId, year);
+                    analyticsService.refreshOrClearWrappedAsync(userId, year);
+                }
+            }
+        };
+
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    postCommitCleanup.run();
+                }
+            });
+        } else {
+            postCommitCleanup.run();
+        }
     }
 
     private void cacheBookInRedis(String cacheKey, BookDto book) {

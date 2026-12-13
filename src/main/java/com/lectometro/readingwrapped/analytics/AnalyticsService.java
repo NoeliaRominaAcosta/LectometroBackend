@@ -66,6 +66,30 @@ public class AnalyticsService {
         recalculateAndCacheWrapped(userId, year);
     }
 
+    @Async
+    public void refreshOrClearWrappedAsync(UUID userId, int year) {
+        invalidateUserWrappedCache(userId, year);
+        Integer count = jdbcTemplate.queryForObject(
+                """
+                SELECT COUNT(*) FROM user_reads
+                WHERE user_id = ?
+                  AND EXTRACT(YEAR FROM date_read) = ?
+                  AND reading_status = 'READ'
+                """,
+                Integer.class,
+                userId, year
+        );
+        if (count != null && count > 0) {
+            recalculateAndCacheWrapped(userId, year);
+        } else {
+            jdbcTemplate.update(
+                    "DELETE FROM wrapped_snapshots WHERE user_id = ? AND year = ?",
+                    userId, year
+            );
+            invalidateUserWrappedCache(userId, year);
+        }
+    }
+
     public void invalidateUserWrappedCache(UUID userId, int year) {
         try {
             redisTemplate.delete(buildUserWrappedCacheKey(userId, year));
@@ -89,7 +113,9 @@ public class AnalyticsService {
                        b.cover_url, b.genres, ur.date_read, ur.user_rating
                 FROM user_reads ur
                 JOIN books b ON b.id = ur.book_id
-                WHERE ur.user_id = ? AND ur.date_read BETWEEN ? AND ?
+                WHERE ur.user_id = ?
+                  AND ur.date_read BETWEEN ? AND ?
+                  AND ur.reading_status = 'READ'
                 ORDER BY ur.date_read ASC
                 """,
                 (rs, rowNum) -> {
@@ -176,9 +202,14 @@ public class AnalyticsService {
             }
         }
 
-        // Si existen lecturas para ese año pero aún no se calculó el snapshot, lo calculamos al vuelo
+        // Si existen lecturas terminadas para ese año pero aún no se calculó el snapshot, lo calculamos al vuelo
         Integer count = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM user_reads WHERE user_id = ? AND EXTRACT(YEAR FROM date_read) = ?",
+                """
+                SELECT COUNT(*) FROM user_reads
+                WHERE user_id = ?
+                  AND EXTRACT(YEAR FROM date_read) = ?
+                  AND reading_status = 'READ'
+                """,
                 Integer.class,
                 userId, year
         );

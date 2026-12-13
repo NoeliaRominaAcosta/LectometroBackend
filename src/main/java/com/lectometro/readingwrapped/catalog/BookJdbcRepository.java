@@ -1,13 +1,17 @@
 package com.lectometro.readingwrapped.catalog;
 
 import java.sql.Array;
+import java.sql.Date;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -52,6 +56,116 @@ public class BookJdbcRepository {
         }
     };
 
+    private static final RowMapper<BookDto> BOOK_WITH_USER_STATUS_ROW_MAPPER = new RowMapper<>() {
+        @Override
+        public BookDto mapRow(ResultSet rs, int rowNum) throws SQLException {
+            BookDto base = BOOK_ROW_MAPPER.mapRow(rs, rowNum);
+            String status = rs.getString("user_reading_status");
+            Date dateReadSql = rs.getDate("user_date_read");
+            LocalDate dateRead = dateReadSql != null ? dateReadSql.toLocalDate() : null;
+            Integer rating = rs.getObject("user_rating") != null ? rs.getInt("user_rating") : null;
+            return base.withUserStatus(status, dateRead, rating);
+        }
+    };
+
+    public Optional<BookDto> findById(UUID bookId) {
+        List<BookDto> list = jdbcTemplate.query(
+                "SELECT * FROM books WHERE id = ?",
+                BOOK_ROW_MAPPER,
+                bookId
+        );
+        return list.stream().findFirst();
+    }
+
+    public List<Integer> findAffectedYearsForUserAndBook(UUID userId, UUID bookId) {
+        return jdbcTemplate.query(
+                """
+                SELECT DISTINCT EXTRACT(YEAR FROM date_read)::INT AS read_year
+                FROM user_reads
+                WHERE user_id = ? AND book_id = ?
+                """,
+                (rs, rowNum) -> rs.getInt("read_year"),
+                userId, bookId
+        );
+    }
+
+    public int deleteUserReadsForBook(UUID userId, UUID bookId) {
+        return jdbcTemplate.update(
+                "DELETE FROM user_reads WHERE user_id = ? AND book_id = ?",
+                userId, bookId
+        );
+    }
+
+    public Set<Integer> upsertUserBookStatus(
+            UUID userId,
+            UUID bookId,
+            ReadingStatus status,
+            LocalDate dateRead,
+            Integer userRating,
+            Integer pagesRead) {
+
+        LocalDate effectiveDate = dateRead != null ? dateRead : LocalDate.now();
+        Integer normalizedRating = userRating != null ? Math.max(1, Math.min(5, userRating)) : null;
+
+        Set<Integer> affectedYears = new LinkedHashSet<>();
+        affectedYears.add(effectiveDate.getYear());
+
+        List<ExistingUserRead> existing = jdbcTemplate.query(
+                """
+                SELECT id, date_read
+                FROM user_reads
+                WHERE user_id = ? AND book_id = ?
+                ORDER BY date_read DESC, id DESC
+                LIMIT 1
+                """,
+                (rs, rowNum) -> new ExistingUserRead(
+                        rs.getObject("id", UUID.class),
+                        rs.getDate("date_read").toLocalDate()
+                ),
+                userId, bookId
+        );
+
+        if (!existing.isEmpty()) {
+            ExistingUserRead latest = existing.getFirst();
+            affectedYears.add(latest.dateRead().getYear());
+            jdbcTemplate.update(
+                    """
+                    UPDATE user_reads
+                    SET reading_status = ?,
+                        user_rating = COALESCE(?, user_rating),
+                        pages_read = COALESCE(?, pages_read)
+                    WHERE id = ?
+                    """,
+                    status.name(),
+                    normalizedRating,
+                    pagesRead,
+                    latest.id()
+            );
+            return affectedYears;
+        }
+
+        jdbcTemplate.update(
+                """
+                INSERT INTO user_reads (id, user_id, book_id, date_read, user_rating, pages_read, reading_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (user_id, book_id, date_read) DO UPDATE SET
+                    reading_status = EXCLUDED.reading_status,
+                    user_rating = COALESCE(EXCLUDED.user_rating, user_reads.user_rating),
+                    pages_read = COALESCE(EXCLUDED.pages_read, user_reads.pages_read)
+                """,
+                UUID.randomUUID(),
+                userId,
+                bookId,
+                Date.valueOf(effectiveDate),
+                normalizedRating,
+                pagesRead,
+                status.name()
+        );
+        return affectedYears;
+    }
+
+    private record ExistingUserRead(UUID id, LocalDate dateRead) {}
+
     public Optional<BookDto> findByIsbn13(String isbn13) {
         List<BookDto> list = jdbcTemplate.query(
                 "SELECT * FROM books WHERE isbn13 = ?",
@@ -62,8 +176,34 @@ public class BookJdbcRepository {
     }
 
     public List<BookDto> searchByTitleOrAuthor(String query, int limit) {
+        return searchByTitleOrAuthor(query, limit, null);
+    }
+
+    public List<BookDto> searchByTitleOrAuthor(String query, int limit, UUID userId) {
         String trimmed = query == null ? "" : query.trim();
         if (trimmed.isEmpty()) {
+            if (userId != null) {
+                return jdbcTemplate.query(
+                        """
+                        SELECT b.*,
+                               ur.reading_status AS user_reading_status,
+                               ur.date_read AS user_date_read,
+                               ur.user_rating AS user_rating
+                        FROM books b
+                        LEFT JOIN LATERAL (
+                            SELECT reading_status, date_read, user_rating
+                            FROM user_reads
+                            WHERE user_id = ? AND book_id = b.id
+                            ORDER BY date_read DESC, id DESC
+                            LIMIT 1
+                        ) ur ON TRUE
+                        ORDER BY b.created_at DESC
+                        LIMIT ?
+                        """,
+                        BOOK_WITH_USER_STATUS_ROW_MAPPER,
+                        userId, limit
+                );
+            }
             return jdbcTemplate.query(
                     "SELECT * FROM books ORDER BY created_at DESC LIMIT ?",
                     BOOK_ROW_MAPPER,
@@ -74,6 +214,31 @@ public class BookJdbcRepository {
         String escapedUpper = escapeLikeWildcards(trimmed.toUpperCase());
         String pattern = "%" + escapedLower + "%";
         String isbnPattern = escapedUpper + "%";
+        if (userId != null) {
+            return jdbcTemplate.query(
+                    """
+                    SELECT b.*,
+                           ur.reading_status AS user_reading_status,
+                           ur.date_read AS user_date_read,
+                           ur.user_rating AS user_rating
+                    FROM books b
+                    LEFT JOIN LATERAL (
+                        SELECT reading_status, date_read, user_rating
+                        FROM user_reads
+                        WHERE user_id = ? AND book_id = b.id
+                        ORDER BY date_read DESC, id DESC
+                        LIMIT 1
+                    ) ur ON TRUE
+                    WHERE LOWER(b.title) LIKE ? ESCAPE '\\'
+                       OR LOWER(b.author) LIKE ? ESCAPE '\\'
+                       OR b.isbn13 LIKE ? ESCAPE '\\'
+                    ORDER BY b.created_at DESC
+                    LIMIT ?
+                    """,
+                    BOOK_WITH_USER_STATUS_ROW_MAPPER,
+                    userId, pattern, pattern, isbnPattern, limit
+            );
+        }
         return jdbcTemplate.query(
                 """
                 SELECT * FROM books
