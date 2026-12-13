@@ -51,12 +51,14 @@ public class AppConfig implements WebMvcConfigurer {
                         .filter(s -> !s.isEmpty())
                         .toArray(String[]::new);
 
-        var registration = registry.addMapping("/api/**")
-                .allowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS")
-                .allowedHeaders("*");
-
-        if (origins.length > 0) {
-            registration.allowedOrigins(origins);
+        if (origins.length == 0) {
+            return;
         }
+
+        registry.addMapping("/api/**")
+                .allowedOriginPatterns(origins)
+                .allowedMethods("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+                .allowedHeaders("*")
+                .maxAge(3600);
     }
 }

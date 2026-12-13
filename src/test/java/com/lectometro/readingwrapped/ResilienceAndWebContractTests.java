@@ -8,6 +8,7 @@ import com.lectometro.readingwrapped.catalog.CatalogService;
 import com.lectometro.readingwrapped.catalog.OpenLibraryClient;
 import com.lectometro.readingwrapped.ingestion.ImportController;
 import com.lectometro.readingwrapped.ingestion.IngestionService;
+import com.lectometro.readingwrapped.shared.AppConfig;
 import com.lectometro.readingwrapped.shared.AuthController;
 import com.lectometro.readingwrapped.shared.GlobalExceptionHandler;
 import com.lectometro.readingwrapped.shared.ResourceNotFoundException;
@@ -17,6 +18,7 @@ import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.springboot3.circuitbreaker.autoconfigure.CircuitBreakerAutoConfiguration;
 import io.github.resilience4j.springboot3.ratelimiter.autoconfigure.RateLimiterAutoConfiguration;
 import io.github.resilience4j.springboot3.retry.autoconfigure.RetryAutoConfiguration;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
@@ -27,10 +29,14 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.core.env.MapPropertySource;
+import org.springframework.mock.web.MockServletContext;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.context.support.AnnotationConfigWebApplicationContext;
+import org.springframework.web.servlet.config.annotation.EnableWebMvc;
 
 import static org.hamcrest.Matchers.is;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -43,7 +49,9 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -282,5 +290,64 @@ class ResilienceAndWebContractTests {
                         .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.status", is(400)));
+    }
+
+    @Configuration
+    @EnableWebMvc
+    static class CorsWebMvcTestConfig {
+        @Bean
+        AuthController authController() {
+            return new AuthController(new UserContextResolver("test-secret-for-cors-2026"), 3600L);
+        }
+    }
+
+    private MockMvc buildCorsMockMvc(String allowedOriginsProperty) {
+        AnnotationConfigWebApplicationContext context = new AnnotationConfigWebApplicationContext();
+        context.setServletContext(new MockServletContext());
+        context.getEnvironment().getPropertySources().addFirst(
+                new MapPropertySource("corsTest", Map.of("app.cors.allowed-origins", allowedOriginsProperty)));
+        context.register(CorsWebMvcTestConfig.class, AppConfig.class);
+        context.refresh();
+        return MockMvcBuilders.webAppContextSetup(context).build();
+    }
+
+    @Test
+    void testCorsPreflightSupportsOriginPatternsAndFailsClosedWhenEmpty() throws Exception {
+        MockMvc patternMvc = buildCorsMockMvc(
+                "https://*--lectometrofrontend.amplify.app,https://lectometrofrontend.amplify.app");
+
+        // 1. Subdominio dinámico de Amplify Gen 3 permitido por patrón
+        patternMvc.perform(options("/api/v1/auth/guest-session")
+                        .header(HttpHeaders.ORIGIN, "https://6fcj5an14z--lectometrofrontend.amplify.app")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_HEADERS, "Authorization,Content-Type,X-User-Id"))
+                .andExpect(status().isOk())
+                .andExpect(header().string(
+                        HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN,
+                        "https://6fcj5an14z--lectometrofrontend.amplify.app"));
+
+        // 2. Origen exacto también permitido
+        patternMvc.perform(options("/api/v1/auth/guest-session")
+                        .header(HttpHeaders.ORIGIN, "https://lectometrofrontend.amplify.app")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST"))
+                .andExpect(status().isOk())
+                .andExpect(header().string(
+                        HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN,
+                        "https://lectometrofrontend.amplify.app"));
+
+        // 3. Origen no autorizado rechazado con 403
+        patternMvc.perform(options("/api/v1/auth/guest-session")
+                        .header(HttpHeaders.ORIGIN, "https://evil.example.com")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST"))
+                .andExpect(status().isForbidden())
+                .andExpect(header().doesNotExist(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
+
+        // 4. Sin orígenes configurados (default en prod) -> fail-closed (403)
+        MockMvc emptyOriginsMvc = buildCorsMockMvc("");
+        emptyOriginsMvc.perform(options("/api/v1/auth/guest-session")
+                        .header(HttpHeaders.ORIGIN, "https://6fcj5an14z--lectometrofrontend.amplify.app")
+                        .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST"))
+                .andExpect(status().isForbidden())
+                .andExpect(header().doesNotExist(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
     }
 }
