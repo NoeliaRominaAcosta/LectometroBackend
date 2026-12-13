@@ -2,31 +2,33 @@ package com.lectometro.readingwrapped;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.lectometro.readingwrapped.analytics.AnalyticsService;
-import com.lectometro.readingwrapped.analytics.WrappedPayload;
-import com.lectometro.readingwrapped.catalog.Book;
-import com.lectometro.readingwrapped.catalog.BookDto;
-import com.lectometro.readingwrapped.catalog.BookEnrichmentRetryWorker;
-import com.lectometro.readingwrapped.catalog.BookEnrichmentStatus;
-import com.lectometro.readingwrapped.catalog.BookJdbcRepository;
-import com.lectometro.readingwrapped.catalog.CatalogService;
-import com.lectometro.readingwrapped.catalog.IsbnResolver;
-import com.lectometro.readingwrapped.catalog.OpenLibraryClient;
-import com.lectometro.readingwrapped.ingestion.CsvRowParseException;
-import com.lectometro.readingwrapped.ingestion.GoodreadsCsvParser;
-import com.lectometro.readingwrapped.ingestion.ImportJobDto;
-import com.lectometro.readingwrapped.ingestion.ImportJobRepository;
-import com.lectometro.readingwrapped.ingestion.ImportJobStatus;
-import com.lectometro.readingwrapped.ingestion.ImportWorkerListener;
-import com.lectometro.readingwrapped.ingestion.IngestionService;
-import com.lectometro.readingwrapped.ingestion.ParsedBookRow;
-import com.lectometro.readingwrapped.ingestion.StoryGraphCsvParser;
-import com.lectometro.readingwrapped.ingestion.UnsupportedCsvFormatException;
-import com.lectometro.readingwrapped.shared.AuthController;
-import com.lectometro.readingwrapped.shared.OAuth2JwtVerifier;
-import com.lectometro.readingwrapped.shared.ResourceNotFoundException;
-import com.lectometro.readingwrapped.shared.UnauthorizedException;
-import com.lectometro.readingwrapped.shared.UserContextResolver;
+import com.lectometro.readingwrapped.service.AnalyticsService;
+import com.lectometro.readingwrapped.dto.WrappedPayload;
+import com.lectometro.readingwrapped.model.Book;
+import com.lectometro.readingwrapped.dto.BookDto;
+import com.lectometro.readingwrapped.dto.CreateCommunityBookRequest;
+import com.lectometro.readingwrapped.dto.MarkAsReadDto;
+import com.lectometro.readingwrapped.worker.BookEnrichmentRetryWorker;
+import com.lectometro.readingwrapped.model.BookEnrichmentStatus;
+import com.lectometro.readingwrapped.repository.BookJdbcRepository;
+import com.lectometro.readingwrapped.service.CatalogService;
+import com.lectometro.readingwrapped.validation.IsbnResolver;
+import com.lectometro.readingwrapped.client.OpenLibraryClient;
+import com.lectometro.readingwrapped.exception.CsvRowParseException;
+import com.lectometro.readingwrapped.parser.GoodreadsCsvParser;
+import com.lectometro.readingwrapped.dto.ImportJobDto;
+import com.lectometro.readingwrapped.repository.ImportJobRepository;
+import com.lectometro.readingwrapped.model.ImportJobStatus;
+import com.lectometro.readingwrapped.worker.ImportWorkerListener;
+import com.lectometro.readingwrapped.service.IngestionService;
+import com.lectometro.readingwrapped.dto.ParsedBookRow;
+import com.lectometro.readingwrapped.parser.StoryGraphCsvParser;
+import com.lectometro.readingwrapped.exception.UnsupportedCsvFormatException;
+import com.lectometro.readingwrapped.controller.AuthController;
+import com.lectometro.readingwrapped.security.OAuth2JwtVerifier;
+import com.lectometro.readingwrapped.exception.ResourceNotFoundException;
+import com.lectometro.readingwrapped.exception.UnauthorizedException;
+import com.lectometro.readingwrapped.security.UserContextResolver;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -653,7 +655,7 @@ class CoreDomainTests {
 
         TransactionSynchronizationManager.initSynchronization();
         try {
-            var req = new com.lectometro.readingwrapped.catalog.CatalogController.CreateCommunityBookRequest(
+            var req = new CreateCommunityBookRequest(
                     "9789878433127",
                     "Nuestra parte de noche",
                     "Mariana Enriquez",
@@ -662,7 +664,7 @@ class CoreDomainTests {
                     2019,
                     List.of("Horror"),
                     null,
-                    new com.lectometro.readingwrapped.catalog.CatalogController.MarkAsReadDto(
+                    new MarkAsReadDto(
                             true, LocalDate.of(2026, 8, 15), 5)
             );
             catalogService.createCommunityBook(userId, req);
