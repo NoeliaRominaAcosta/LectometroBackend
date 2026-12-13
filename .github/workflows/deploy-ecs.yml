@@ -4,9 +4,19 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - "docker-compose.yml"
+      - "infra/**"
+      - "qa-harness/**"
+      - "**/*.md"
   pull_request:
     branches:
       - main
+    paths-ignore:
+      - "docker-compose.yml"
+      - "infra/**"
+      - "qa-harness/**"
+      - "**/*.md"
   workflow_dispatch:
 
 permissions:
@@ -104,9 +114,36 @@ jobs:
             --region "${AWS_REGION}" \
             --output json
 
-      - name: Wait for ECS service stability
+      - name: Wait for ECS service stability (up to 20 min for Canary rollout)
         run: |
-          aws ecs wait services-stable \
-            --cluster "${ECS_CLUSTER}" \
-            --services "${ECS_SERVICE_NAME}" \
-            --region "${AWS_REGION}"
+          MAX_ATTEMPTS=60
+          SLEEP_SECONDS=20
+          for attempt in $(seq 1 "${MAX_ATTEMPTS}"); do
+            DEPLOYMENTS_JSON="$(aws ecs describe-services \
+              --cluster "${ECS_CLUSTER}" \
+              --services "${ECS_SERVICE_NAME}" \
+              --region "${AWS_REGION}" \
+              --query "services[0].deployments" \
+              --output json)"
+
+            COUNT="$(echo "${DEPLOYMENTS_JSON}" | jq 'length')"
+            PRIMARY_STATE="$(echo "${DEPLOYMENTS_JSON}" | jq -r '.[] | select(.status == "PRIMARY") | .rolloutState')"
+            SUMMARY="$(echo "${DEPLOYMENTS_JSON}" | jq -r '[.[] | "\(.status)=\(.rolloutState)(\(.runningCount)/\(.desiredCount))"] | join(", ")')"
+
+            echo "[Attempt ${attempt}/${MAX_ATTEMPTS}] ${SUMMARY}"
+
+            if [ "${COUNT}" -eq 1 ] && [ "${PRIMARY_STATE}" = "COMPLETED" ]; then
+              echo "ECS service reached steady state successfully."
+              exit 0
+            fi
+
+            if [ "${PRIMARY_STATE}" = "FAILED" ]; then
+              echo "ECS deployment failed/rolled back."
+              exit 1
+            fi
+
+            sleep "${SLEEP_SECONDS}"
+          done
+
+          echo "Timed out waiting for ECS service stability after $((MAX_ATTEMPTS * SLEEP_SECONDS))s."
+          exit 1
