@@ -9,6 +9,7 @@ import com.lectometro.readingwrapped.dto.ParsedBookRow;
 import com.lectometro.readingwrapped.exception.CsvRowParseException;
 import com.lectometro.readingwrapped.exception.UnsupportedCsvFormatException;
 import com.lectometro.readingwrapped.model.ImportJobStatus;
+import com.lectometro.readingwrapped.model.ReadingStatus;
 import com.lectometro.readingwrapped.parser.CsvFormatParser;
 import com.lectometro.readingwrapped.repository.ImportJobRepository;
 import com.lectometro.readingwrapped.service.AnalyticsService;
@@ -226,7 +227,9 @@ public class ImportWorkerListener {
 
                         // Persistencia con Idempotencia Dura: ON CONFLICT (user_id, book_id, date_read) DO UPDATE
                         upsertUserRead(userId, book.id(), parsed);
-                        affectedYears.add(parsed.dateRead().getYear());
+                        if (parsed.readingStatus() == ReadingStatus.READ && parsed.dateRead() != null) {
+                            affectedYears.add(parsed.dateRead().getYear());
+                        }
                         processedRows++;
 
                     } catch (CsvRowParseException rowEx) {
@@ -369,21 +372,26 @@ public class ImportWorkerListener {
     private void upsertUserRead(UUID userId, UUID bookId, ParsedBookRow parsed) {
         Integer pages = parsed.pageCount();
         Integer rating = parsed.userRating();
+        String status = parsed.readingStatus() != null
+                ? parsed.readingStatus().name()
+                : ReadingStatus.READ.name();
 
         jdbcTemplate.update(
                 """
-                INSERT INTO user_reads (id, user_id, book_id, date_read, user_rating, pages_read)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO user_reads (id, user_id, book_id, date_read, user_rating, pages_read, reading_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (user_id, book_id, date_read) DO UPDATE SET
                     user_rating = COALESCE(EXCLUDED.user_rating, user_reads.user_rating),
-                    pages_read = COALESCE(EXCLUDED.pages_read, user_reads.pages_read)
+                    pages_read = COALESCE(EXCLUDED.pages_read, user_reads.pages_read),
+                    reading_status = EXCLUDED.reading_status
                 """,
                 UUID.randomUUID(),
                 userId,
                 bookId,
                 java.sql.Date.valueOf(parsed.dateRead()),
                 rating,
-                pages
+                pages,
+                status
         );
     }
 }

@@ -108,10 +108,16 @@ public class CatalogService {
             log.debug("Libro {} en estado PENDING_RETRY en DB. Reintentando enriquecimiento con OpenLibrary.", isbn13);
         }
 
-        // 3. Cache Miss o PENDING_RETRY: Si es ISBN sintético (SYNTH-*), su estado es NOT_APPLICABLE (no aplica llamada a OpenLibrary)
+        // 3. Cache Miss o PENDING_RETRY:
+        //    - Si es ISBN sintético (SYNTH-*), intentamos búsqueda por título+autor en OpenLibrary Search
+        //      para conseguir portada/géneros; si no matchea, queda en NOT_APPLICABLE (CSV_FALLBACK).
+        //    - Si es ISBN real y /api/books devuelve NOT_APPLICABLE (sin portada), también probamos Search por título+autor.
         OpenLibraryClient.ExternalBookMetadata meta;
         if (IsbnResolver.isSynthetic(isbn13)) {
-            meta = new OpenLibraryClient.ExternalBookMetadata(
+            Optional<OpenLibraryClient.ExternalBookMetadata> byTitle = openLibraryClient != null
+                    ? openLibraryClient.searchByTitleAndAuthor(title, author, csvPages, csvPublishYear)
+                    : Optional.empty();
+            meta = byTitle.orElseGet(() -> new OpenLibraryClient.ExternalBookMetadata(
                     title,
                     null,
                     csvPages != null ? csvPages : 250,
@@ -121,9 +127,32 @@ public class CatalogService {
                     BookEnrichmentStatus.NOT_APPLICABLE,
                     BookEnrichmentStatus.NOT_APPLICABLE.toNeedsEnrichmentFlag(),
                     "CSV_FALLBACK"
-            );
+            ));
         } else {
             meta = openLibraryClient.fetchByIsbn(isbn13, title, author, csvPages, csvPublishYear);
+            if (!StringUtils.hasText(meta.coverUrl())
+                    && meta.enrichmentStatus() != BookEnrichmentStatus.PENDING_RETRY) {
+                Optional<OpenLibraryClient.ExternalBookMetadata> byTitle =
+                        openLibraryClient.searchByTitleAndAuthor(title, author, csvPages, csvPublishYear);
+                if (byTitle.isPresent()) {
+                    OpenLibraryClient.ExternalBookMetadata found = byTitle.get();
+                    if (meta.enrichmentStatus() == BookEnrichmentStatus.NOT_APPLICABLE) {
+                        meta = found;
+                    } else if (StringUtils.hasText(found.coverUrl())) {
+                        meta = new OpenLibraryClient.ExternalBookMetadata(
+                                meta.title(),
+                                meta.description(),
+                                meta.pageCount(),
+                                meta.genres(),
+                                found.coverUrl(),
+                                meta.publishYear(),
+                                meta.enrichmentStatus(),
+                                meta.needsEnrichment(),
+                                meta.source()
+                        );
+                    }
+                }
+            }
         }
 
         BookDto saved = bookRepository.upsertBook(

@@ -2,10 +2,12 @@ package com.lectometro.readingwrapped.parser;
 
 import com.lectometro.readingwrapped.dto.ParsedBookRow;
 import com.lectometro.readingwrapped.exception.CsvRowParseException;
+import com.lectometro.readingwrapped.model.ReadingStatus;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -37,8 +39,8 @@ public class StoryGraphCsvParser implements CsvFormatParser {
 
     @Override
     public ParsedBookRow parseRecord(int rowNumber, CSVRecord record) throws CsvRowParseException {
-        String status = getSafe(record, "Read Status");
-        if (!"read".equalsIgnoreCase(status.trim())) {
+        ReadingStatus status = resolveReadStatus(getSafe(record, "Read Status"));
+        if (status == null) {
             return ParsedBookRow.skipped(rowNumber);
         }
 
@@ -48,25 +50,33 @@ public class StoryGraphCsvParser implements CsvFormatParser {
         }
         String rawIdentifier = StringUtils.hasText(rawIsbn) ? rawIsbn.trim() : "ROW-" + rowNumber;
 
-        String rawDate = getSafe(record, "Last Date Read");
-        if (!StringUtils.hasText(rawDate)) {
-            rawDate = getSafe(record, "Dates Read");
-        }
-        if (!StringUtils.hasText(rawDate)) {
-            return ParsedBookRow.skipped(rowNumber);
-        }
+        LocalDate effectiveDate;
+        if (status == ReadingStatus.READ) {
+            String rawDate = getSafe(record, "Last Date Read");
+            if (!StringUtils.hasText(rawDate)) {
+                rawDate = getSafe(record, "Dates Read");
+            }
+            if (!StringUtils.hasText(rawDate)) {
+                return ParsedBookRow.skipped(rowNumber);
+            }
 
-        // Extrae la última fecha en formatos simples, rangos ("2026/01/02-2026/01/15", "2026-01-02 - 2026-01-15")
-        // o relecturas separadas por coma ("2025/01/01-2025/01/10, 2026/05/01-2026/05/12")
-        String datePart = extractLastDateToken(rawDate.trim());
+            // Extrae la última fecha en formatos simples, rangos ("2026/01/02-2026/01/15", "2026-01-02 - 2026-01-15")
+            // o relecturas separadas por coma ("2025/01/01-2025/01/10, 2026/05/01-2026/05/12")
+            String datePart = extractLastDateToken(rawDate.trim());
 
-        LocalDate dateRead = datePart != null ? parseDate(datePart) : null;
-        if (dateRead == null) {
-            throw new CsvRowParseException(
-                    rowNumber,
-                    rawIdentifier,
-                    "Formato de fecha de lectura inválido en StoryGraph: '" + rawDate + "'"
-            );
+            effectiveDate = datePart != null ? parseDate(datePart) : null;
+            if (effectiveDate == null) {
+                throw new CsvRowParseException(
+                        rowNumber,
+                        rawIdentifier,
+                        "Formato de fecha de lectura inválido en StoryGraph: '" + rawDate + "'"
+                );
+            }
+        } else {
+            String rawDateAdded = getSafe(record, "Date Added");
+            String datePart = StringUtils.hasText(rawDateAdded) ? extractLastDateToken(rawDateAdded.trim()) : null;
+            LocalDate parsedAdded = datePart != null ? parseDate(datePart) : null;
+            effectiveDate = parsedAdded != null ? parsedAdded : LocalDate.now();
         }
 
         String title = getSafe(record, "Title");
@@ -84,15 +94,29 @@ public class StoryGraphCsvParser implements CsvFormatParser {
         return new ParsedBookRow(
                 rowNumber,
                 true,
+                status,
                 rawIsbn,
                 null,
                 title.trim(),
                 StringUtils.hasText(author) ? author.trim() : "Autor Desconocido",
                 pages,
                 null,
-                dateRead,
+                effectiveDate,
                 rating
         );
+    }
+
+    private ReadingStatus resolveReadStatus(String rawStatus) {
+        if (!StringUtils.hasText(rawStatus)) {
+            return null;
+        }
+        return switch (rawStatus.trim().toLowerCase(Locale.ROOT)) {
+            case "read" -> ReadingStatus.READ;
+            case "to-read", "to_read" -> ReadingStatus.TO_READ;
+            case "currently-reading", "currently_reading", "reading" -> ReadingStatus.READING;
+            case "did-not-finish", "did_not_finish", "dnf", "abandoned" -> ReadingStatus.ABANDONED;
+            default -> null;
+        };
     }
 
     private String extractLastDateToken(String raw) {

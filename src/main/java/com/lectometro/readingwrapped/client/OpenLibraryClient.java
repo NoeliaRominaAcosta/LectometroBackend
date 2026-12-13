@@ -6,8 +6,11 @@ import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import io.github.resilience4j.retry.annotation.Retry;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
@@ -120,8 +123,14 @@ public class OpenLibraryClient {
             genres.add("Fiction");
         }
 
-        String coverUrl = bookNode.path("cover").path("large").asText(
-                "https://covers.openlibrary.org/b/isbn/" + isbn13 + "-L.jpg");
+        JsonNode coverNode = bookNode.path("cover");
+        String coverUrl = coverNode.path("large").asText(null);
+        if (!StringUtils.hasText(coverUrl)) {
+            coverUrl = coverNode.path("medium").asText(null);
+        }
+        if (!StringUtils.hasText(coverUrl)) {
+            coverUrl = coverNode.path("small").asText(null);
+        }
 
         String description = extractDescription(bookNode);
 
@@ -136,6 +145,164 @@ public class OpenLibraryClient {
                 BookEnrichmentStatus.ENRICHED.toNeedsEnrichmentFlag(),
                 "OPEN_LIBRARY"
         );
+    }
+
+    /**
+     * Fallback gratuito contra OpenLibrary Search API (/search.json) cuando un libro no tiene ISBN
+     * o su edición específica (ej. edición española/argentina) no está indexada en /api/books por ISBN.
+     * Valida coincidencia de apellido de autor para evitar portadas erróneas.
+     */
+    public Optional<ExternalBookMetadata> searchByTitleAndAuthor(
+            String rawTitle,
+            String rawAuthor,
+            Integer fallbackPages,
+            Integer fallbackPublishYear) {
+        if (restClient == null || !StringUtils.hasText(rawTitle)) {
+            return Optional.empty();
+        }
+
+        String cleanTitle = cleanTitleForSearch(rawTitle);
+        String cleanAuthor = StringUtils.hasText(rawAuthor) ? rawAuthor.trim() : "";
+
+        try {
+            Optional<ExternalBookMetadata> exact = querySearchEndpoint(
+                    cleanTitle, cleanAuthor, true, rawTitle, fallbackPages, fallbackPublishYear);
+            if (exact.isPresent()) {
+                return exact;
+            }
+            return querySearchEndpoint(
+                    cleanTitle, cleanAuthor, false, rawTitle, fallbackPages, fallbackPublishYear);
+        } catch (Exception ex) {
+            log.debug("Fallback OpenLibrary Search no disponible para '{}': {}", cleanTitle, ex.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    private Optional<ExternalBookMetadata> querySearchEndpoint(
+            String cleanTitle,
+            String cleanAuthor,
+            boolean structuredParams,
+            String originalTitle,
+            Integer fallbackPages,
+            Integer fallbackPublishYear) {
+        JsonNode root = restClient.get()
+                .uri(uriBuilder -> {
+                    var builder = uriBuilder.path("/search.json")
+                            .queryParam("limit", 5)
+                            .queryParam("fields", "title,author_name,cover_i,subject,first_publish_year,number_of_pages_median");
+                    if (structuredParams) {
+                        builder.queryParam("title", cleanTitle);
+                        if (StringUtils.hasText(cleanAuthor) && !"Autor Desconocido".equalsIgnoreCase(cleanAuthor)) {
+                            builder.queryParam("author", cleanAuthor);
+                        }
+                    } else {
+                        String q = (StringUtils.hasText(cleanAuthor) && !"Autor Desconocido".equalsIgnoreCase(cleanAuthor))
+                                ? cleanTitle + " " + cleanAuthor
+                                : cleanTitle;
+                        builder.queryParam("q", q);
+                    }
+                    return builder.build();
+                })
+                .retrieve()
+                .body(JsonNode.class);
+
+        if (root == null || !root.path("docs").isArray()) {
+            return Optional.empty();
+        }
+
+        for (JsonNode doc : root.path("docs")) {
+            if (!doc.hasNonNull("cover_i")) {
+                continue;
+            }
+            if (!matchesAuthor(doc.path("author_name"), cleanAuthor)) {
+                continue;
+            }
+
+            long coverId = doc.get("cover_i").asLong(0);
+            if (coverId <= 0) {
+                continue;
+            }
+
+            String coverUrl = "https://covers.openlibrary.org/b/id/" + coverId + "-L.jpg";
+            Integer pages = fallbackPages != null && fallbackPages > 0
+                    ? fallbackPages
+                    : (doc.hasNonNull("number_of_pages_median") ? doc.get("number_of_pages_median").asInt() : 250);
+            Integer pubYear = fallbackPublishYear != null
+                    ? fallbackPublishYear
+                    : (doc.hasNonNull("first_publish_year") ? doc.get("first_publish_year").asInt() : null);
+
+            List<String> genres = new ArrayList<>();
+            JsonNode subjectsNode = doc.path("subject");
+            if (subjectsNode.isArray()) {
+                for (JsonNode sub : subjectsNode) {
+                    String name = sub.asText("");
+                    if (StringUtils.hasText(name) && genres.size() < 5) {
+                        genres.add(name);
+                    }
+                }
+            }
+            if (genres.isEmpty()) {
+                genres.add("Fiction");
+            }
+
+            return Optional.of(new ExternalBookMetadata(
+                    StringUtils.hasText(originalTitle) ? originalTitle : doc.path("title").asText(cleanTitle),
+                    null,
+                    pages,
+                    genres,
+                    coverUrl,
+                    pubYear,
+                    BookEnrichmentStatus.ENRICHED,
+                    BookEnrichmentStatus.ENRICHED.toNeedsEnrichmentFlag(),
+                    "OPEN_LIBRARY_SEARCH"
+            ));
+        }
+
+        return Optional.empty();
+    }
+
+    public static String cleanTitleForSearch(String rawTitle) {
+        if (!StringUtils.hasText(rawTitle)) {
+            return "";
+        }
+        String cleaned = rawTitle.replaceAll("\\s*\\([^)]*\\)\\s*$", "").trim();
+        return StringUtils.hasText(cleaned) ? cleaned : rawTitle.trim();
+    }
+
+    private static boolean matchesAuthor(JsonNode authorNamesNode, String expectedAuthor) {
+        if (!StringUtils.hasText(expectedAuthor) || "Autor Desconocido".equalsIgnoreCase(expectedAuthor.trim())) {
+            return true;
+        }
+        if (authorNamesNode == null || !authorNamesNode.isArray() || authorNamesNode.isEmpty()) {
+            return false;
+        }
+
+        String normalizedExpected = normalizeAscii(expectedAuthor);
+        String[] tokens = normalizedExpected.split("\\s+");
+        String surname = tokens.length > 0 ? tokens[tokens.length - 1] : normalizedExpected;
+        if (surname.length() < 3) {
+            surname = normalizedExpected;
+        }
+
+        for (JsonNode candidate : authorNamesNode) {
+            String normalizedCandidate = normalizeAscii(candidate.asText(""));
+            if (normalizedCandidate.contains(surname)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeAscii(String input) {
+        if (input == null) {
+            return "";
+        }
+        return Normalizer.normalize(input, Normalizer.Form.NFD)
+                .replaceAll("\\p{M}+", "")
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9\\s]", " ")
+                .replaceAll("\\s+", " ")
+                .trim();
     }
 
     public static String extractDescription(JsonNode bookNode) {

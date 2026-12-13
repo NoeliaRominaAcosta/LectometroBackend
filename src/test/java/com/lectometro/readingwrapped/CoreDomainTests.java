@@ -19,6 +19,7 @@ import com.lectometro.readingwrapped.parser.GoodreadsCsvParser;
 import com.lectometro.readingwrapped.dto.ImportJobDto;
 import com.lectometro.readingwrapped.repository.ImportJobRepository;
 import com.lectometro.readingwrapped.model.ImportJobStatus;
+import com.lectometro.readingwrapped.model.ReadingStatus;
 import com.lectometro.readingwrapped.worker.ImportWorkerListener;
 import com.lectometro.readingwrapped.service.IngestionService;
 import com.lectometro.readingwrapped.dto.ParsedBookRow;
@@ -121,8 +122,9 @@ class CoreDomainTests {
         String goodreadsCsv = """
                 Book Id,Title,Author,ISBN,ISBN13,My Rating,Number of Pages,Original Publication Year,Date Read,Date Added,Exclusive Shelf
                 101,Dune,Frank Herbert,="0441172717",="9780441172719",5,688,1965,2026/07/15,2026/01/01,read
-                102,Pendiente,Autor X,="",="",0,300,2020,,,to-read
+                102,Pendiente,Autor X,="",="",0,300,2020,,2026/02/10,to-read
                 103,Corrupto,Autor Y,="",="ISBN-BAD",3,200,2020,2026/99/99,2026/01/01,read
+                104,En Curso,Autor Z,="",="9788415979227",3.75,112,2014,,2026/12/08,currently-reading
                 """;
 
         try (CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).build()
@@ -132,32 +134,51 @@ class CoreDomainTests {
 
             ParsedBookRow row1 = goodreadsParser.parseRecord(1, records.get(0));
             assertTrue(row1.shouldProcess());
+            assertEquals(ReadingStatus.READ, row1.readingStatus());
             assertEquals("Dune", row1.title());
             assertEquals(LocalDate.of(2026, 7, 15), row1.dateRead());
             assertEquals(5, row1.userRating());
             assertEquals(688, row1.pageCount());
 
             ParsedBookRow row2 = goodreadsParser.parseRecord(2, records.get(1));
-            assertFalse(row2.shouldProcess(), "Un libro en 'to-read' debe ser omitido");
+            assertTrue(row2.shouldProcess(), "Un libro en 'to-read' debe importarse con estado TO_READ");
+            assertEquals(ReadingStatus.TO_READ, row2.readingStatus());
+            assertEquals(LocalDate.of(2026, 2, 10), row2.dateRead());
 
             assertThrows(CsvRowParseException.class, () -> goodreadsParser.parseRecord(3, records.get(2)));
+
+            ParsedBookRow row4 = goodreadsParser.parseRecord(4, records.get(3));
+            assertTrue(row4.shouldProcess(), "Un libro en 'currently-reading' debe importarse con estado READING");
+            assertEquals(ReadingStatus.READING, row4.readingStatus());
+            assertEquals(4, row4.userRating(), "Rating decimal 3.75 debe redondearse a 4");
         }
 
         StoryGraphCsvParser storyGraphParser = new StoryGraphCsvParser();
         String storyGraphCsv = """
-                Title,Authors,ISBN/UID,Number of Pages,Read Status,Last Date Read,Star Rating
-                El camino de los reyes,Brandon Sanderson,9788466657662,1200,read,2026-08-20,4.5
+                Title,Authors,ISBN/UID,Number of Pages,Read Status,Last Date Read,Date Added,Star Rating
+                El camino de los reyes,Brandon Sanderson,9788466657662,1200,read,2026-08-20,2026-08-01,4.5
+                Pendiente SG,Autor SG,9788415979227,250,to-read,,2026-09-01,
+                Leyendo SG,Autor SG2,9788415979227,300,currently-reading,,2026-10-01,
                 """;
         try (CSVParser parser = CSVFormat.DEFAULT.builder().setHeader().setSkipHeaderRecord(true).build()
                 .parse(new StringReader(storyGraphCsv))) {
-            CSVRecord rec = parser.getRecords().getFirst();
+            var records = parser.getRecords();
             assertTrue(storyGraphParser.supportsHeaders(parser.getHeaderMap().keySet()));
-            ParsedBookRow parsed = storyGraphParser.parseRecord(1, rec);
+            ParsedBookRow parsed = storyGraphParser.parseRecord(1, records.get(0));
             assertTrue(parsed.shouldProcess());
+            assertEquals(ReadingStatus.READ, parsed.readingStatus());
             assertEquals("El camino de los reyes", parsed.title());
             assertEquals(1200, parsed.pageCount());
             assertEquals(LocalDate.of(2026, 8, 20), parsed.dateRead());
             assertEquals(5, parsed.userRating());
+
+            ParsedBookRow sgToRead = storyGraphParser.parseRecord(2, records.get(1));
+            assertTrue(sgToRead.shouldProcess());
+            assertEquals(ReadingStatus.TO_READ, sgToRead.readingStatus());
+
+            ParsedBookRow sgReading = storyGraphParser.parseRecord(3, records.get(2));
+            assertTrue(sgReading.shouldProcess());
+            assertEquals(ReadingStatus.READING, sgReading.readingStatus());
         }
     }
 

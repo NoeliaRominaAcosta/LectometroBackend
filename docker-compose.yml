@@ -71,7 +71,7 @@ services:
       - AWS_ENDPOINT_URL=http://localstack:4566
       - S3_PRESIGNED_ENDPOINT=http://localhost:4566
       - CDN_BASE_URL=http://localhost:4566/reading-wrapped-assets
-      - OPENLIBRARY_BASE_URL=http://wiremock:8080
+      - OPENLIBRARY_BASE_URL=${OPENLIBRARY_BASE_URL:-https://openlibrary.org}
       - PUBLIC_SHARE_BASE_URL=http://localhost:5173
     depends_on:
       postgres:
