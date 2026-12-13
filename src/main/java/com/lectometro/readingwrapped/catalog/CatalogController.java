@@ -48,6 +48,18 @@ public class CatalogController {
         return catalogService.searchBooks(query, userId);
     }
 
+    @GetMapping("/my-library")
+    public List<BookDto> getUserLibraryByStatus(
+            @RequestParam(name = "status", required = false) String statusParam,
+            @RequestHeader(value = "X-User-Id", required = false) String xUserId,
+            @RequestHeader(value = "Authorization", required = false) String authorization) {
+        UUID userId = userContextResolver.resolveUserId(xUserId, authorization);
+        ReadingStatus status = (!StringUtils.hasText(statusParam) || "ALL".equalsIgnoreCase(statusParam.trim()))
+                ? null
+                : ReadingStatus.fromNullable(statusParam);
+        return catalogService.getUserBooksByStatus(userId, status);
+    }
+
     private UUID resolveOptionalUserId(String xUserId, String authorization) {
         if (!StringUtils.hasText(xUserId) && !StringUtils.hasText(authorization)) {
             return null;

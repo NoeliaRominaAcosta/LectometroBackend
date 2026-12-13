@@ -339,6 +339,36 @@ class ResilienceAndWebContractTests {
                 .andExpect(status().isOk());
         verify(catalogService).searchBooks("dune", null);
 
+        // 6b. GET /catalog/books/my-library?status=TO_READ requiere sesión en modo estricto y valida status
+        UUID pendingBookId = UUID.randomUUID();
+        when(catalogService.getUserBooksByStatus(any(), org.mockito.ArgumentMatchers.eq(ReadingStatus.TO_READ)))
+                .thenReturn(List.of(new BookDto(
+                        pendingBookId, "9788433998859", "Nuestra parte de noche", "Mariana Enriquez",
+                        null, 680, List.of("Terror"), null, 2019, false, "COMMUNITY", null, Instant.now(),
+                        "TO_READ", null, null)));
+
+        mockMvc.perform(get("/api/v1/catalog/books/my-library").param("status", "TO_READ"))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(get("/api/v1/catalog/books/my-library")
+                        .param("status", "INVALID")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(get("/api/v1/catalog/books/my-library")
+                        .param("status", "TO_READ")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].userReadingStatus", is("TO_READ")));
+
+        when(catalogService.getUserBooksByStatus(any(), org.mockito.ArgumentMatchers.isNull()))
+                .thenReturn(List.of());
+        mockMvc.perform(get("/api/v1/catalog/books/my-library")
+                        .param("status", "ALL")
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + validJwt))
+                .andExpect(status().isOk());
+        verify(catalogService).getUserBooksByStatus(any(), org.mockito.ArgumentMatchers.isNull());
+
         // 7. PATCH /catalog/books/{bookId}/status actualiza el estado (TO_READ, READING, READ, ABANDONED, FINISHED)
         UUID statusBookId = UUID.randomUUID();
         when(catalogService.updateBookReadingStatus(any(), org.mockito.ArgumentMatchers.eq(statusBookId), org.mockito.ArgumentMatchers.eq(ReadingStatus.READING), any(), any()))

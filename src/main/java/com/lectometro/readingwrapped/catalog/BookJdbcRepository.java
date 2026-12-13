@@ -175,6 +175,52 @@ public class BookJdbcRepository {
         return list.stream().findFirst();
     }
 
+    public List<BookDto> findUserBooksByStatus(UUID userId, ReadingStatus status, int limit) {
+        if (status == null) {
+            return jdbcTemplate.query(
+                    """
+                    SELECT b.*,
+                           ur.reading_status AS user_reading_status,
+                           ur.date_read AS user_date_read,
+                           ur.user_rating AS user_rating
+                    FROM books b
+                    JOIN LATERAL (
+                        SELECT reading_status, date_read, user_rating
+                        FROM user_reads
+                        WHERE user_id = ? AND book_id = b.id
+                        ORDER BY date_read DESC, id DESC
+                        LIMIT 1
+                    ) ur ON TRUE
+                    ORDER BY ur.date_read DESC, b.created_at DESC
+                    LIMIT ?
+                    """,
+                    BOOK_WITH_USER_STATUS_ROW_MAPPER,
+                    userId, limit
+            );
+        }
+        return jdbcTemplate.query(
+                """
+                SELECT b.*,
+                       ur.reading_status AS user_reading_status,
+                       ur.date_read AS user_date_read,
+                       ur.user_rating AS user_rating
+                FROM books b
+                JOIN LATERAL (
+                    SELECT reading_status, date_read, user_rating
+                    FROM user_reads
+                    WHERE user_id = ? AND book_id = b.id
+                    ORDER BY date_read DESC, id DESC
+                    LIMIT 1
+                ) ur ON TRUE
+                WHERE ur.reading_status = ?
+                ORDER BY ur.date_read DESC, b.created_at DESC
+                LIMIT ?
+                """,
+                BOOK_WITH_USER_STATUS_ROW_MAPPER,
+                userId, status.name(), limit
+        );
+    }
+
     public List<BookDto> searchByTitleOrAuthor(String query, int limit) {
         return searchByTitleOrAuthor(query, limit, null);
     }

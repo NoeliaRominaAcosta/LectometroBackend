@@ -259,6 +259,10 @@ public class CatalogService {
         return bookRepository.searchByTitleOrAuthor(query, 20, userId);
     }
 
+    public List<BookDto> getUserBooksByStatus(UUID userId, ReadingStatus status) {
+        return bookRepository.findUserBooksByStatus(userId, status, 100);
+    }
+
     public record CoverUploadUrlResponse(
             String uploadUrl,
             String publicCoverUrl,
